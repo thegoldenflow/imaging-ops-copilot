@@ -25,9 +25,10 @@ router = APIRouter(prefix="/api")
 
 @router.get("/health")
 def health():
+    # Docker runs this every 30 s: count() is one SQL count, where len() copied all ~19,500 appointments.
     store = get_store()
     spend = budget.status()
-    return {"status": "ok", "llm_mode": get_gateway().mode, "appointments": len(store.appointments),
+    return {"status": "ok", "llm_mode": get_gateway().mode, "appointments": store.appointments.count(),
             "background": {"workers": settings.background_workers, "idle_paused": activity.idle(),
                            "idle_pause_minutes": settings.idle_pause_minutes, "ai": settings.background_ai},
             "ai_budget": {"capped": spend["limit_usd"] is not None, "reached": spend["reached"]}}
