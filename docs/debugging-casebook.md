@@ -2934,7 +2934,7 @@ mock 的输出是作者写的，永远符合 schema、永远秒回。所以下�
 - **来源：** 本会话 2026-12-21，从服务器内存排查会话分出来，专门查 `ioc_api` 的重启。线上全程只读：读日志、cgroup 和 `pg_stat`，没有重启，也没有在线上容器里跑探针。
 - **代码与提交：** `apps/api/app/core/store.py`（`Store.release`、`unit_of_work`、`reset_store`）、`apps/api/app/core/unit_of_work.py`、
   `apps/api/app/core/db/repo.py`（`ModuleSpace.release`）、`apps/api/app/ehr/fhirstore.py`、`apps/api/app/core/audit.py`、`apps/api/app/aiops/evalrun.py`、
-  `apps/api/app/main.py`（注释）、`apps/api/tests/test_memory_release.py`；分支 `claude/api-memory-leak`（写这条时还没提交，等负责人确认；提交后补上提交号）。
+  `apps/api/app/main.py`（注释）、`apps/api/tests/test_memory_release.py`；分支 `claude/api-memory-leak`，提交 `725ca91`。
   实验用的探针、脚本和采样记录在会话的 scratchpad 里，没有进仓库。
 
 ---
