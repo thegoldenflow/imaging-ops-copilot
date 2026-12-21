@@ -9,8 +9,9 @@ interface and add a unit of work underneath:
   compared with its snapshot and only changed columns are written, so code that
   mutates a model in place needs no explicit save.
 - New keys are upserted, deleted keys deleted.
-- A query that goes to the database (full load, due-item claim, blind-index
-  lookup) first flushes the table, so it sees this unit of work's own changes.
+- A query that goes to the database (full load, count, due-item claim,
+  blind-index lookup) first flushes the table, so it sees this unit of work's
+  own changes.
 - Decoded rows are kept in a per-process cache keyed by row and `xmin` (the id of
   the transaction that wrote that row version). A full-table load reads only keys
   and xmin, and fetches, decrypts and validates just the rows that changed; the
@@ -33,7 +34,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, Union, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
-from sqlalchemy import bindparam, delete, insert, literal_column, select, update
+from sqlalchemy import bindparam, delete, func, insert, literal_column, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.db import schema
@@ -384,6 +385,16 @@ class EntityTable(Generic[T]):
         self.flush()
         table = self._codec.m.table
         return self._store.conn().execute(select(table.c.seq).limit(1)).first() is None
+
+    def count(self) -> int:
+        """What len() returns, without loading a row: len() copies every row into this unit of work. Pending
+        changes are written first, so they are counted; a complete table (a detached store's, always) counts its
+        loaded rows, as len() does."""
+        if self._complete:
+            return len(self._map)
+        self.flush()
+        table = self._codec.m.table
+        return self._store.conn().execute(select(func.count()).select_from(table)).scalar_one()
 
     def find_by(self, field: str, value: Any) -> list[T]:
         """Rows whose field equals value. Encrypted fields are matched through their blind index."""

@@ -148,6 +148,7 @@
 | 7.9 | 每日自动重置改成故事线重置：只生成一次；量内存时探针等的审计条数被重置清掉 | 平台 / hospital | 性能 · 内存 · 定时任务 · 测量 |
 | 7.10 | 失败的每日重置每 2 秒重来一次：每个进程每天只试一次；两种测试写法在没修时也通过 | 平台 / hospital | 定时任务 · 内存 · 测试 |
 | 7.11 | 线上 API 每 4 小时被内存上限杀掉：每个 Store 是循环引用，调高的 GC 阈值让它几乎等不到回收（也是 7.8 的根因） | 平台 | 内存 · GC · 部署 · 测量 |
+| 7.12 | 健康检查改成 SQL 计数（每次 0.21 → 0.005 秒 CPU）；7.11 的请求回归测试靠健康检查制造负载，会悄悄变成空测试 | 平台 | 性能 · 测试 · 数据层 |
 | 8.1 | 生成器第一次校准：医院被挤爆 | hospital | 合成数据 |
 | 8.2 | ICU 太空，看到三次才修 | hospital | 合成数据 |
 | 8.3 | 术前 Task 指向错误的 id | hospital | 合成数据 · 引用 |
@@ -2940,7 +2941,7 @@ mock 的输出是作者写的，永远符合 schema、永远秒回。所以下�
   - 大堆上定位"谁在涨"：按类型名数对象（`gc.get_objects()`），再看每一代各有多少对象。这比 tracemalloc 便宜得多，tracemalloc 在这里慢到用不了。
   - 调高 GC 阈值是有代价的：它默认垃圾都由引用计数释放。只要代码里有一个"每个请求一份"的循环引用，阈值一调高就成了泄漏。
     对象之间互相指回（`self._store = store`）是最常见的循环。用完就主动断开或清空，比指望 GC 可靠。
-  - 健康检查也是负载：它每 30 秒一次，永远在跑，要尽量便宜。这里它每次复制约两万行，本机约 0.4 秒。
+  - 健康检查也是负载：它每 30 秒一次，永远在跑，要尽量便宜。这里它每次复制约两万行，本机约 0.4 秒（7.12 改成了 SQL 计数）。
   - `OOMKilled=false`、`ExitCode=0` 不代表没被杀：看 `journalctl -k` 里的 `Memory cgroup out of memory`。7.8 用的是 `docker events` 里的 `oom` 事件。
   - 回归测试要锁住机制而不是现象：关掉 GC 之后，用完的工作单元不应留下任何它加载的对象。修复前失败、修复后通过。
   - 修复后 RSS 还在涨，先分清三种情况：GC 对象数（`gc.get_objects()`）、所有已分配块数（`sys.getallocatedblocks()`，包括字符串）、
@@ -2954,6 +2955,55 @@ mock 的输出是作者写的，永远符合 schema、永远秒回。所以下�
   `apps/api/app/core/db/repo.py`（`ModuleSpace.release`）、`apps/api/app/ehr/fhirstore.py`、`apps/api/app/core/audit.py`、`apps/api/app/aiops/evalrun.py`、
   `apps/api/app/main.py`（注释）、`apps/api/tests/test_memory_release.py`；分支 `claude/api-memory-leak`，提交 `725ca91`。
   实验用的探针、脚本和采样记录在会话的 scratchpad 里，没有进仓库。
+
+### 7.12 健康检查改成 SQL 计数：每次 0.21 秒 CPU 降到 0.005 秒；7.11 的请求回归测试会悄悄变成空测试
+
+- **现象：** 7.11 修好了泄漏，健康检查本身却还是很贵。`GET /api/health` 返回 `len(store.appointments)`，`EntityTable.__len__` 调 `_load_all()`，
+  每次都从行缓存给 19,499 条预约各复制一份，放进这个请求的 Store。Docker 每 30 秒跑一次，永远在跑；线上是一台 2 核的小机器，还和其他项目共用。
+  这不是 bug，只是浪费：这次只让它变便宜，泄漏的修复不依赖它。
+- **怎么查的：**
+  1. **先定下"什么不能变"。** 改代码之前，在自己的测试库（`ioc_test_healthcount`）上用一个临时探针（`pytest -p tests.conftest` 跑 scratchpad 里的测试文件，不进仓库）
+     记下 `/api/health` 的完整响应，再量 20 次检查的平均 CPU（`time.process_time()`，先请求一次把行缓存填热，和运行中的服务器一样）：
+     `appointments` 是 19499，每次 0.2062 秒。7.11 在容器里量到的约 0.4 秒是另一种量法，这里只拿同一种量法做前后对比。
+  2. **`count()` 要回答三个问题。**
+     - 这个工作单元里还没写库的改动算不算？`len()` 算（`_load_all()` 先 `flush()`），所以 `count()` 也先 `flush()`，再 `SELECT count(*)`，和 `is_empty()` 一样。
+     - detached Store（没有数据库）怎么答？它的表从一开始就是完整的（`expunge()` 里 `self._complete = self._store.detached`），
+       而它的 `conn()` 会抛 `RuntimeError("A detached store has no database connection")`。所以表已完整时直接返回 `len(self._map)`：detached Store 永远走这条路。
+     - 有库的 Store 已经整表加载过（`_complete`，包括 `clear()` 之后）：同样返回 `len(self._map)`，和 `len()` 一致。
+     `len()` 不动：别的调用方数完接着就要遍历这些行。
+  3. **改之前先看哪些测试用到了健康检查。** `tests/test_memory_release.py::test_a_request_frees_the_rows_it_loaded`（7.11 的请求回归测试）
+     正是靠"健康检查会加载全部预约"来制造负载，再检查请求结束后中间件把它们释放了。健康检查不再加载之后，这个测试照样通过，可它什么也不测了：
+     就算有人删掉 `UnitOfWorkMiddleware` 里的 `store.release()`，它也不会失败。
+     - 能不能换一个会加载全部预约的真实接口？排班看板、转诊门户这些都要登录。这个测试用 `own_stores`（每个请求开自己的 Store，直接提交到整个会话共用的测试库），
+       登录会把 `auth_sessions` 的一行和审计事件真的提交进去，留给后面的测试。不用。
+     - 改成一个最小的 FastAPI 应用：挂同一个 `UnitOfWorkMiddleware`，加一个路由 `len(get_store().appointments)`。测的还是那个机制，也不再依赖健康检查怎么实现。
+  4. **新测试怎么证明"健康检查不加载预约"。** 只数请求之后还活着的 `Appointment` 不够：7.11 修好之后，请求加载的对象在请求结束时就被释放了，前后数一样多。
+     所以 `test_a_health_check_loads_no_appointments` 关掉 GC，再把 `Store.release` 换成空函数：请求加载过的对象都会留在 Store 的循环引用上，一个也跑不掉。
+     数请求前后活着的 `Appointment`，差值应该是 0。不管对象从哪条路径来（解码、从行缓存复制），都会被数到。
+- **根因：** 不是缺陷。在这个数据层里，`len()` 意味着把整张表加载进工作单元，而健康检查只要一个数字。
+- **怎么修：** `EntityTable.count()`（`apps/api/app/core/db/repo.py`）：表已完整就返回 `len(self._map)`；否则先 `flush()`，再执行 `select(func.count()).select_from(table)`。
+  `/api/health` 改用 `store.appointments.count()`。`test_memory_release.py` 的请求测试改用自己的路由（上面第 3 步）。
+- **怎么证明：**
+  1. 响应不变：改前改后的 JSON 按键排序后完全相同（`appointments` 都是 19499）。
+  2. CPU：同一种量法，每次健康检查 0.2062 秒 → 0.0047 秒，约少了 44 倍。
+  3. 两个新写法的测试在旧行为下都会失败（scratchpad 里的探针用 `pytest.raises(AssertionError)` 包住原测试函数，不改仓库代码）：
+     - 把 `EntityTable.count` 换回 `len(self)`（旧的健康检查）：`the health check made 38998 Appointment objects`。
+       38,998 = 19,499 × 2：这时行缓存是冷的，每行先解码一份，再给行缓存复制一份。
+     - 把 `Store.release` 换成空函数（7.11 修复之前的中间件）：`19499 of the 19499 appointment copies wait for the GC`。
+  4. `tests/test_db.py::test_count_is_len_without_loading_rows`：`count()` 之后 identity map 是空的；加两条、删一条（都还没写库）之后 `count() == len() == total + 1`；
+     detached Store 的 `count()` 等于 `len()`，而且没碰数据库（碰了就会抛上面那个 `RuntimeError`）。
+  5. `test_core.py`、`test_db.py`、`test_memory_release.py` 40 个全部通过；也读 `/api/health` 的 `test_spend_guard.py` 和数据层的 `test_db_threads.py` 16 个全部通过。
+     都在自己的测试库上跑。
+- **经验：**
+  - 优化一段代码之前，先查有没有测试拿它当工具用，而不是在测它。这里一个回归测试拿"健康检查很贵"来制造负载；优化之后它不会失败，只会悄悄变成空测试。
+    检查办法：把这个测试要守住的修复（这里是 `Store.release`）临时去掉，看它还会不会失败。
+  - 数对象的测试，要先把"对象会被释放"的路径堵住（关 GC，`release` 换成空函数），否则创建了又马上释放的对象数不到。
+  - 给 `len()` 加一个便宜的兄弟方法，而不是改 `len()` 的语义：调用方很多，有的数完就要遍历。
+  - 改动前后的比较，用同一种量法、同一个探针；和别处量到的数（这里是 7.11 的 0.4 秒）只能比量级。
+- **范围：** 平台（数据层、健康检查、测试）。
+- **来源：** 7.11 的后续，2026-12-21 从排查会话分出来。只在本机的测试库上做，没有碰线上；是否部署由负责人决定。
+- **代码与提交：** `apps/api/app/core/db/repo.py`（`EntityTable.count`）、`apps/api/app/modules/admin/router.py`（`health`）、
+  `apps/api/tests/test_memory_release.py`、`apps/api/tests/test_db.py`；分支 `claude/health-sql-count`，提交 `10ba126`。探针在会话的 scratchpad 里，没有进仓库。
 
 ---
 
@@ -4739,6 +4789,7 @@ WP9 开工前的只读审计、读端到端截图、核对 README 里的一句�
 9. 做新旧对比之前，量过噪声底吗（旧代码对旧代码、交替跑几轮）？
 10. 应该修在哪一层？修在这一层，会不会影响别的东西（别的模型、别的 agent、别的星期几、并行的分支）？
 11. 写了"修之前失败"的测试吗？在旧代码或故意弄坏的实现上确认过它会失败吗？负面测试关掉的是唯一的途径吗？
+    要优化掉的代码，有没有别的测试拿它当工具用（7.12）？
 12. 结果是不是"太好"了（满分、0 失败、0/0 达标）？评测集和规则是不是出自同一个人？
 13. 被测功能有几条路径（模型 / 兜底、中文 / 英文 / 法文、离线 / Temporal）？每条都跑过吗？
 14. 有没有"先查后写"？拿锁之后重读了吗？人会不会走在流程前面，在流程问之前就做完了？

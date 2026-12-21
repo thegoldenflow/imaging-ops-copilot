@@ -65,6 +65,24 @@ def test_objects_from_the_row_cache_are_independent(fresh_state):
     assert third.modules["dose_records"][record_id].events[0].ctdivol_mgy != -1.0
 
 
+def test_count_is_len_without_loading_rows(fresh_state):
+    store = get_store()
+    total = store.appointments.count()
+    assert total > 1000 and not store.appointments._map  # one SQL count; len() would have loaded every row
+
+    key = store.conn().execute(text("SELECT row_key FROM appointments ORDER BY seq LIMIT 1")).scalar_one()
+    first = store.appointments[key]
+    for new_id in ("APT-COUNT-1", "APT-COUNT-2"):
+        store.appointments[new_id] = first.model_copy(update={"id": new_id})
+    del store.appointments[key]
+    assert store.appointments.count() == total + 1  # the pending changes are written first, so they count
+    assert len(store.appointments) == total + 1
+
+    detached = Store()  # no database: counts what it holds, as len() does
+    detached.appointments["APT-COUNT-1"] = first.model_copy(update={"id": "APT-COUNT-1"})
+    assert detached.appointments.count() == len(detached.appointments) == 1
+
+
 def test_phi_columns_are_ciphertext_in_sql(fresh_state):
     store = get_store()
     patient = next(iter(store.patients.values()))

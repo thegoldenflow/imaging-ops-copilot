@@ -7,15 +7,20 @@ memory cap killed it every ~4 hours.
 
 Each test turns the GC off and counts the live model objects of one type: whatever a finished unit of work still
 holds then is waiting for the GC, which here never comes.
+
+The health check itself no longer loads the appointments: it counts them in SQL.
 """
 
 import gc
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.core.db.repo import clear_process_cache
 from app.core.models import Appointment, Patient
-from app.core.store import reset_store, set_ambient_store, unit_of_work
+from app.core.store import Store, get_store, reset_store, set_ambient_store, unit_of_work
+from app.core.unit_of_work import UnitOfWorkMiddleware
 
 
 def _live(cls: type) -> int:
@@ -55,13 +60,29 @@ def test_a_unit_of_work_frees_the_rows_it_loaded(own_stores, no_gc):
     assert retained == 0, f"{retained} of the {n} appointment copies wait for the GC"
 
 
-def test_a_request_frees_the_rows_it_loaded(own_stores, client, no_gc):
-    assert client.get("/api/health").status_code == 200  # counts the appointments: loads a copy of each
+def test_a_request_frees_the_rows_it_loaded(own_stores, no_gc):
+    # The app's middleware around a route that loads every appointment, as the health check did (no app route does
+    # that without a login, and a login here would commit to the session's database).
+    app = FastAPI()
+    app.add_middleware(UnitOfWorkMiddleware)
+    app.add_api_route("/appointments", lambda: {"count": len(get_store().appointments)})  # loads a copy of each
+    with TestClient(app) as client:
+        assert client.get("/appointments").status_code == 200  # fills the process's row cache, which stays
+        before = _live(Appointment)
+        n = client.get("/appointments").json()["count"]
+        retained = _live(Appointment) - before
+    assert n > 1000
+    assert retained == 0, f"{retained} of the {n} appointment copies wait for the GC"
+
+
+def test_a_health_check_loads_no_appointments(own_stores, client, no_gc, monkeypatch):
+    """Docker runs it every 30 s; len() copied every appointment into the request's store each time."""
+    monkeypatch.setattr(Store, "release", lambda self: None)  # with the GC off too, the request keeps what it loads
     before = _live(Appointment)
     body = client.get("/api/health").json()
-    retained = _live(Appointment) - before
-    assert body["appointments"] > 1000
-    assert retained == 0, f"{retained} of the {body['appointments']} appointment copies wait for the GC"
+    created = _live(Appointment) - before
+    assert created == 0, f"the health check made {created} Appointment objects"
+    assert body["appointments"] == _count_appointments() > 1000  # what len() counts
 
 
 def test_a_reset_frees_the_data_set_it_generated(fresh_state, no_gc):
