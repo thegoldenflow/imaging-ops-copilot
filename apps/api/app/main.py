@@ -239,6 +239,9 @@ async def _aiops_loop() -> None:
 async def lifespan(_: FastAPI):
     # Requests copy thousands of cached rows; with the default thresholds the cyclic GC keeps
     # rescanning the large, long-lived row cache (app/core/db/repo.py). Measured ~30% faster.
+    # The price: a full collection now comes only after ~250 million net allocations, so garbage that
+    # only the cyclic GC can free piles up. A Store is such a cycle; it releases its rows when its unit
+    # of work ends (Store.release), or the API grows until its memory cap kills it (casebook 7.11).
     gc.set_threshold(50_000, 50, 100)
     await asyncio.to_thread(init_db)  # migrate; generate the demo data on first start
     workflow_bridge.install()  # domain events -> Temporal (only with TEMPORAL_ADDRESS)

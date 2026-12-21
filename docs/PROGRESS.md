@@ -1601,6 +1601,15 @@ Found by walking step 1 on main 5e73b68 as a first-time presenter (the self-guid
 - [x] deployed as v0.4.0 on 2026-10-20 (owner's go; main 66c92f7): images `wsyjh8/imaging-ops-{api,web}:v0.4.0`, smoke-tested locally first (health, a storyline reset to Margaret Ellis at step 1, the callers' labels); on the server `.env.bak-v0.3.0` and `~/ioc-before-v0.4.0.dump` (70 MB) before the switch, no migration. After it: https://ops.jasonyao.dev serves the landing page and `/tour/manager` (manifest version 42a814c), the API is healthy on Gemini, and one storyline reset prepared the live story (31 s; API 997 MiB of 1.5 GiB, no restart). Rollback: `.env.bak-v0.3.0`, `up -d`.
 - [ ] Not done: the tour is not linked from the signed-in home page.
 
+### The API's memory leak: every Store released when its unit of work ends (found on the live server, 2026-12-21) — done
+
+- [x] Why: on the server `ioc_api` (v0.4.0, cap 1.5 GiB) had restarted 331 times: the kernel's cgroup OOM killer every ~4 h 10 min with nobody using the site, and at the 08:00 daily reset (`OOMKilled` stays false; `journalctl -k` has the kills). Cause: every collection points back at its Store, so a Store and the rows it loaded are a reference cycle, and with `gc.set_threshold(50_000, 50, 100)` a Store still alive at a generation-1 collection reaches the oldest generation, which was not collected again in hours. The health check (`len(store.appointments)`, every 30 s) left a copy of all 19,499 appointments at a time; each reset left the whole generated data set (casebook 7.8's ~400 MiB). Casebook 7.11.
+- [x] `Store.release()` drops what a store holds; `unit_of_work()`, `UnitOfWorkMiddleware` (after the response, also closing a transaction a failed commit left open), `reset_store()` (the generated set, once written) and the AI Ops eval runner call it. GC thresholds unchanged.
+- [x] Tests: `tests/test_memory_release.py` (GC off, count live models after a unit of work, a request and a reset): all three fail on main (`19499 of the 19499 appointment copies wait for the GC`, `2003 generated patients wait for the GC`), pass with the fix. Backend suite 931 passed, 1 failed: `test_phase3.py::test_board_groups_unread_studies_with_turnaround_targets` (`assert 45 > 50`), which fails on main too (date-dependent).
+- [x] Measured locally with the v0.4.0 image and the fixed `app/` mounted (own Postgres, mock model, nobody signed in): 600 health checks 814 → 2814 MiB without the fix, 505 → 525 MiB with it; four resets 1294 → 2987 MiB without, 500 → 965 MiB with (then flat).
+- [ ] Not deployed: the server still runs v0.4.0 (owner's decision).
+- [ ] Not done: the health check still copies every appointment to count them (about 0.4 s of CPU each locally); a SQL count would do.
+
 ## Environment notes
 
 - `ANTHROPIC_API_KEY` and `GOOGLE_AGENT_PLATFORM_API_KEY` are not configured in the cloud environment; everything runs in mock mode there.

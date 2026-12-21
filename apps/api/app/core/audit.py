@@ -95,6 +95,10 @@ class AuditLog:
         self._store = store
         self._pending: list[AuditEvent] = []  # detached store only
 
+    def release(self) -> None:
+        """The store is done (Store.release)."""
+        self._pending = []
+
     def record(
         self,
         *,
