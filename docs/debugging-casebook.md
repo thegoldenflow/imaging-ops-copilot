@@ -3003,7 +3003,7 @@ mock 的输出是作者写的，永远符合 schema、永远秒回。所以下�
 - **范围：** 平台（数据层、健康检查、测试）。
 - **来源：** 7.11 的后续，2026-12-21 从排查会话分出来。只在本机的测试库上做，没有碰线上；是否部署由负责人决定。
 - **代码与提交：** `apps/api/app/core/db/repo.py`（`EntityTable.count`）、`apps/api/app/modules/admin/router.py`（`health`）、
-  `apps/api/tests/test_memory_release.py`、`apps/api/tests/test_db.py`；未提交。探针在会话的 scratchpad 里，没有进仓库。
+  `apps/api/tests/test_memory_release.py`、`apps/api/tests/test_db.py`；分支 `claude/health-sql-count`，提交 `10ba126`。探针在会话的 scratchpad 里，没有进仓库。
 
 ---
 
