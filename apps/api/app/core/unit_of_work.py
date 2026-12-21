@@ -4,7 +4,8 @@ The middleware opens a Store for the request and makes it current for
 get_store(). When the response starts, it commits (status below 500) or rolls
 back (server error) before any byte goes out, so a failed commit becomes a 500
 instead of a success the client cannot trust. Audit events are written
-separately (app/core/audit.py) and stay on record either way.
+separately (app/core/audit.py) and stay on record either way. Once the response
+is sent, the store releases what it loaded (Store.release).
 
 In tests a single ambient store is shared by the test body and every request;
 the middleware saves it (flush, change counter) after each request and drops loaded objects, so the
@@ -60,11 +61,19 @@ class UnitOfWorkMiddleware:
                     return
             await send(message)
 
+        def done() -> None:
+            try:
+                store.close()  # rolls back a transaction still open (no response started, or the commit failed)
+            finally:
+                store.release()  # free what the request loaded now, not at the GC's next full collection
+
         with use_store(store):
             try:
                 await self.app(scope, receive, send_wrapper)
             finally:
-                if not finished:
-                    if shared is not None:
+                if shared is not None:
+                    if not finished:
                         store.expunge()
-                    await anyio.to_thread.run_sync(store.close)
+                        await anyio.to_thread.run_sync(store.close)
+                else:
+                    await anyio.to_thread.run_sync(done)

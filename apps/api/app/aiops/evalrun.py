@@ -128,6 +128,7 @@ def _rolled_back(store=None):
         set_ambient_store(None)
         outer.rollback()
         conn.close()
+        st.release()  # what the suite loaded (Store.release)
 
 
 @contextlib.contextmanager

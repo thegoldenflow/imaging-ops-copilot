@@ -248,6 +248,22 @@ class Store:
         if self._tx is not None:
             self.rollback()
 
+    def release(self) -> None:
+        """Let go of everything this store holds, once it is done: its unit of work has committed or rolled back, or
+        a reset has written its generated data to the database.
+
+        Every collection points back at its store, so a store and all the rows it loaded form a reference cycle,
+        which reference counting never frees: only the cyclic GC does. With the thresholds main.py sets, a store that
+        is still in use when a generation-1 collection runs moves to the oldest generation, and that one is collected
+        so rarely that the API grew until its memory cap killed it (every ~4 hours from the health checks, ~400 MiB
+        per demo reset: casebook 7.11). Dropping the contents here frees them by reference counting at once; only
+        the empty shell is left to the GC. A later read goes to the database again; a detached store is empty."""
+        self._after_commit = []
+        self.expunge()
+        self.modules.release()
+        self.fhir.release()
+        self.audit.release()
+
     # ----- ids and change counter -----
 
     def next_id(self, prefix: str) -> str:
@@ -361,13 +377,16 @@ def unit_of_work() -> Iterator[Store]:
         _ambient.fire_after_commit()
         return
     store = Store(EngineSource(get_engine()))
-    with use_store(store):
-        try:
-            yield store
-        except BaseException:
-            store.rollback()
-            raise
-        store.commit()
+    try:
+        with use_store(store):
+            try:
+                yield store
+            except BaseException:
+                store.rollback()
+                raise
+            store.commit()
+    finally:
+        store.release()  # free what it loaded now, not at the GC's next full collection (Store.release)
 
 
 # ---------- Seeding and reset ----------
@@ -449,6 +468,8 @@ def reset_store(seed: int | None = None) -> Store:
     if not store.detached:
         store.conn().execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": REWRITE_LOCK})
     persist(data, store, rows)
+    data.release()  # the whole generated data set; it is in the database now (Store.release)
+    del data, rows
     # A reset is today's reset: the generated data carries no marker, and without one the scheduler's daily reset
     # (DEMO_DAILY_RESET_HOUR, checked every 2 s) regenerated the data again within seconds of a reset done after its
     # hour, wiping what the caller planted next (the storyline's preset: casebook 12.15).

@@ -712,6 +712,11 @@ class ModuleSpace:
         self._deleted: set[str] = set()
         self._checked: set[str] = set()
 
+    def release(self) -> None:
+        """The store is done (Store.release): also drop a detached store's own caches."""
+        self.expunge()
+        self._own_caches.clear()
+
     @staticmethod
     def _kind(name: str) -> str:
         if name in schema.MODULE_ENTITIES:

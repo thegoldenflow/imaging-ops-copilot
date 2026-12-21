@@ -39,6 +39,8 @@ services:
     # 2026-10-18: ~850 MiB after start, ~1.2 GiB peak during a demo reset, and each reset leaves ~400 MiB more
     # behind. Past the cap the kernel kills the API and restart: unless-stopped brings it back; a reset killed
     # midway rolls back (one transaction). Override with API_MEM_LIMIT in .env. See docs/DEPLOY.md.
+    # That growth was a leak (every Store a reference cycle the raised GC thresholds left in memory), fixed after
+    # v0.4.0, which hit the cap about every 4 hours even with nobody using it (docs/debugging-casebook.md 7.11).
     mem_limit: ${API_MEM_LIMIT:-1536m}
     memswap_limit: ${API_MEM_LIMIT:-1536m}
     depends_on:

@@ -254,6 +254,11 @@ class FhirStore:
     def expunge(self) -> None:
         self._cache.clear()
 
+    def release(self) -> None:
+        """The store is done (Store.release): also drop a detached store's resources."""
+        self._cache.clear()
+        self._mem.clear()
+
     def flush(self) -> int:
         return 0  # writes go to the database immediately
 

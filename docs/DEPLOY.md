@@ -291,11 +291,15 @@ docker rm -f ioc_smoke && docker exec imaging-ops-copilot-postgres-1 psql -U ioc
 ### API 内存上限（`API_MEM_LIMIT`，默认 1536m）
 
 一次“Reset demo”在服务器上用了 28 秒，API 的 anon 内存从 829MiB 升到 1179MiB，之后**不回落**。本机用同一个镜像连做 4 次重置：
-anon 从 869MiB 依次到 1047、1466、1814MiB，最后一次故事线重置后 2291MiB，每次多留下约 400MiB（内存泄漏，原因未查明，见调试手册 7.8）。
-不加上限的话，API 会随着重置次数一直涨，把同一台机器上的其他服务挤进 swap。
+anon 从 869MiB 依次到 1047、1466、1814MiB，最后一次故事线重置后 2291MiB，每次多留下约 400MiB（见调试手册 7.8）。
+v0.4.0 在线上即使没人用也会一直涨，约每 4 小时撞一次上限（重启 331 次，2026-12-21）。
+
+原因在调试手册 7.11 查明并修好了：每个请求、每个后台步骤的 Store 和它加载的行是一个循环引用，`app/main.py` 调高的 GC 阈值让它们几乎等不到回收，
+健康检查每 30 秒就留下一份 1.95 万条预约的复制品，每次重置留下整份生成的数据。修复后 Store 用完就释放（`Store.release`），
+本机同条件下连打 600 次健康检查 anon 只多 20MiB（修复前多 2000MiB），连续重置不再每次多一份。上限仍然保留，作为保护。
 
 所以 `docker-compose.prod.yml` 给 API 设了 `mem_limit` 和 `memswap_limit`（同一个值，也就是不许用 swap），默认 1.5GiB：
-刚启动约 850MiB，一次重置的峰值约 1.2GiB，放得下；泄漏攒到上限时，内核杀掉 API，`restart: unless-stopped` 把它拉起来，内存回到起点。
+刚启动约 850MiB，一次重置的峰值约 1.2GiB，放得下；万一涨到上限，内核杀掉 API，`restart: unless-stopped` 把它拉起来，内存回到起点。
 重置在一个数据库事务里写数据，中途被杀会回滚，旧数据完好；登录令牌存在库里，重启后不用重新登录。代价是被杀的那个请求失败，API 重启期间（约半分钟）页面报 502。
 
 每日自动重置（`DEMO_DAILY_RESET_HOUR`）就是一次故事线重置：只生成一次数据，重置后故事线停在第 1 步，访客不用再自己点 Reset to the start。
@@ -304,6 +308,7 @@ anon 从 869MiB 依次到 1047、1466、1814MiB，最后一次故事线重置后
 ```bash
 docker stats --no-stream ioc_api                                   # MEM USAGE / LIMIT
 docker inspect ioc_api --format 'oom={{.State.OOMKilled}} restarts={{.RestartCount}}'
+sudo journalctl -k --since today | grep -E 'Killed process .*uvicorn'   # OOMKilled stays false here: the kernel log is the record
 ```
 
 机器内存更大时可以在 `.env` 里调高，例如 `API_MEM_LIMIT=2g`，然后 `up -d`。
@@ -373,6 +378,6 @@ Windows 开发机常有被 Hyper-V 保留的端口段（`netsh interface ipv4 sh
 | 上传胸片报 413 | 超过 nginx 的 25MB 限制（`apps/web/nginx.conf`） |
 | 工作流页面显示 "unreachable" | 设了 `TEMPORAL_ADDRESS` 但 `ioc_temporal` 没起来，或没加 `--profile workflows` |
 | 工作流页面显示 "offline" 但想开 | API 没读到 `TEMPORAL_ADDRESS=temporal:7233`：写进 `.env` 后 `up -d` 重建 API |
-| API 容器被 OOM 杀掉（`docker inspect ioc_api` 里 `OOMKilled: true`） | 多半是撞到了 `API_MEM_LIMIT`：几次重置后泄漏攒满了上限（见“API 内存上限”），它会自己重启，数据不丢。频繁发生就调高上限或加内存；不要在小机器上开 HAPI |
+| API 容器被 OOM 杀掉（`RestartCount` 一直涨；`OOMKilled` 可能仍是 `false`，看 `journalctl -k` 里的 `Memory cgroup out of memory`） | 撞到了 `API_MEM_LIMIT`（见“API 内存上限”），它会自己重启，数据不丢。v0.4.0 及更早的镜像有泄漏，约每 4 小时一次（调试手册 7.11）；修复后的镜像还频繁发生就调高上限或加内存；不要在小机器上开 HAPI |
 | “Reset demo” 后几十秒页面很慢 | 正在重新生成全院数据，等它完成；每日自动重置（`DEMO_DAILY_RESET_HOUR`）挑没人用的时间 |
 | 审计日志里 IP 全是同一个内网地址 | 代理链没有传 `X-Forwarded-For`；Caddy 默认会传，检查是否被改过 |
